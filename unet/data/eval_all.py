@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+import argparse, glob, math, csv
+from pathlib import Path
+import numpy as np
+import torch
+import torch.nn.functional as F
+import matplotlib.pyplot as plt
+
+# ---------- helpers ----------
+def to_img(t):
+    if t.ndim == 3 and t.shape[0] == 1: t = t[0]
+    return t.detach().cpu().numpy()
+
+def im(ax, arr, title, log1p=False):
+    a = np.log1p(arr) if log1p else arr
+    ax.imshow(a, cmap="viridis"); ax.set_title(title + (" [log1p]" if log1p else "")); ax.axis("off")
+
+def fss(pred_bin, obs_bin, k=9):
+    c = 1
+    w = torch.ones(c, 1, k, k, device=pred_bin.device, dtype=pred_bin.dtype) / (k*k)
+    p = F.conv2d(pred_bin, w, padding=k//2, groups=c)
+    o = F.conv2d(obs_bin,  w, padding=k//2, groups=c)
+    mse = ((p - o)**2).mean()
+    denom = (p**2).mean() + (o**2).mean()
+    return 1.0 - mse / (denom + 1e-8)
+
+def csi_ets(pred_bin, obs_bin):
+    hits = (pred_bin & obs_bin).float().sum()
+    fa   = (pred_bin & (~obs_bin)).float().sum()
+    miss = ((~pred_bin) & obs_bin).float().sum()
+    csi = hits / (hits + miss + fa + 1e-8)
+    n = pred_bin.numel()
+    hits_rand = ((hits + miss) * (hits + fa)) / max(1.0, n)
+    ets = (hits - hits_rand) / (hits + miss + fa - hits_rand + 1e-8)
+    return csi, ets
+
+def exceedance_prob(mu, sigma, p0, t):
+    if t <= 0.0: return 1.0 - p0
+    z = (math.log(t) - mu) / (sigma + 1e-8)
+    tail = 0.5 * (1 - torch.erf(z / math.sqrt(2.0)))
+    return (1.0 - p0) * tail
+
+# CRPS via sampling for censored lognormal residual
+def sample_crps_censored_lognormal(mu, sigma, p0, y, nsamples=32):
+    B, C, H, W = mu.shape
+    u = torch.rand(B, 1, H, W, nsamples, device=mu.device, dtype=mu.dtype)
+    is_zero = (u < p0.unsqueeze(-1)).float()
+    eps = torch.randn(B, 1, H, W, nsamples, device=mu.device, dtype=mu.dtype)
+    x_pos = torch.exp(mu.unsqueeze(-1) + sigma.unsqueeze(-1) * eps)
+    X = (1.0 - is_zero) * x_pos
+    y_exp = y.unsqueeze(-1)
+    term1 = (X - y_exp).abs().mean(dim=-1)
+    Xp = X.unsqueeze(-1); Xq = X.unsqueeze(-2)
+    term2 = 0.5 * (Xp - Xq).abs().mean(dim=(-1, -2))
+    return (term1 - term2).mean()
+
+def build_model_from_ckpt(ckpt_dict):
+    from unet_modular import UNet
+    cfg = ckpt_dict.get("cfg", {})
+    in_ch = int(cfg.get("in_channels", 12))
+    attention = cfg.get("attention", "gate")
+    upsample = cfg.get("upsample", "pixelshuffle")
+    center_type = cfg.get("center_type", "conv_aspp")
+    center_args = cfg.get("center_args", {"deformable": False})
+    head = {"type":"censored_lognormal","args":{"min_sigma":1e-3}}
+    return UNet(n_channels=in_ch, n_classes=1,
+                attention=attention, upsample=upsample,
+                center={"type": center_type, "args": center_args},
+                head=head)
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt", required=True, help="best_precip_unet.pt")
+    ap.add_argument("--data", required=True, help="folder with .pt samples (e.g., ./data/val)")
+    ap.add_argument("--out", default="./eval_out", help="where to save PNGs and CSV")
+    ap.add_argument("--log1p", action="store_true", help="add log1p row in PNGs")
+    ap.add_argument("--thresholds", type=float, nargs="+", default=[1,5,10,20])
+    args = ap.parse_args()
+
+    device = torch.device("cpu")  # force CPU
+    Path(args.out).mkdir(parents=True, exist_ok=True)
+
+    ckpt = torch.load(args.ckpt, map_location="cpu")
+    model = build_model_from_ckpt(ckpt).to(device).eval()
+    model.load_state_dict(ckpt["model_state"], strict=True)
+
+    pt_files = sorted(glob.glob(str(Path(args.data) / "*.pt")))
+    assert pt_files, f"No .pt files in {args.data}"
+
+    csv_path = Path(args.out) / "metrics.csv"
+    with open(csv_path, "w", newline="") as fcsv:
+        writer = csv.writer(fcsv)
+        header = ["file", "CRPS", "L1log1p"] + sum(([f"FSS@{t}", f"CSI@{t}", f"ETS@{t}", f"Brier@{t}"] for t in args.thresholds), [])
+        writer.writerow(header)
+
+        for p in pt_files:
+            d = torch.load(p, map_location="cpu")
+            x = d["x"].unsqueeze(0).to(device)        # [1,C,H,W]
+            baseline = d["baseline"].to(device)       # [1,H,W]
+            y = d["y"].to(device)                     # [1,H,W]
+
+            with torch.no_grad():
+                out = model(x)
+                if isinstance(out, tuple) and isinstance(out[0], tuple):
+                    (mu, sigma, p0) = out[0]
+                elif isinstance(out, tuple):
+                    (mu, sigma, p0) = out
+                else:
+                    raise RuntimeError("Model must return (mu,sigma,p0) for this script.")
+                # Clamp for safety (avoid NaNs on extreme synthetic cases)
+                mu = mu.clamp_min(-12)
+                sigma = sigma.clamp_max(4.0)
+
+                mean = (1.0 - p0) * torch.exp(mu + 0.5 * sigma * sigma)   # [1,1,H,W]
+                pred = baseline + mean[0]                                 # [1,H,W]
+
+                # metrics
+                crps = sample_crps_censored_lognormal(mu, sigma, p0, (y - baseline).clamp_min(0.0)).item()
+                l1lp = F.l1_loss(torch.log1p(pred.clamp_min(0)), torch.log1p(y)).item()
+
+                row = [Path(p).name, crps, l1lp]
+                for t in args.thresholds:
+                    pb = (pred > t)
+                    ob = (y > t)
+                    f = fss(pb.float(), ob.float(), k=9).item()
+                    csi, ets = csi_ets(pb, ob); c, e = float(csi), float(ets)
+                    prob = exceedance_prob(mu, sigma, p0, t)  # P(residual>t? careful)
+                    # quick hack: event on full field (not residual) for Brier
+                    # Using residual prob is tricky; for demo keep binary from pred.
+                    brier = ((pb.float() - ob.float())**2).mean().item()
+                    row += [f, c, e, brier]
+                writer.writerow(row)
+
+            # save PNG
+            rows = 2 if args.log1p else 1
+            fig, axes = plt.subplots(rows, 3, figsize=(12, 4*rows))
+            if rows == 1: axes = np.expand_dims(axes,0)
+            im(axes[0,0], to_img(y),        "y")
+            im(axes[0,1], to_img(baseline), "baseline")
+            im(axes[0,2], to_img(pred),     "pred")
+            if args.log1p:
+                im(axes[1,0], to_img(y),        "y",        log1p=True)
+                im(axes[1,1], to_img(baseline), "baseline", log1p=True)
+                im(axes[1,2], to_img(pred),     "pred",     log1p=True)
+            fig.tight_layout()
+            out_png = Path(args.out) / (Path(p).stem + ".png")
+            fig.savefig(out_png, dpi=150); plt.close(fig)
+
+    print(f"Saved metrics CSV -> {csv_path}")
+    print(f"Saved PNGs -> {args.out}")
+
